@@ -16,13 +16,23 @@ import os
 import sys
 
 POP = tuple(bin(i).count("1") for i in range(256))
+# Solved-cell text by singleton mask: STR[1 << (v - 1)] == str(v).
+STR = tuple(
+    str(i.bit_length()) if i and not i & (i - 1) else ""
+    for i in range(256)
+)
 CACHE = {}
 IN_DIR = "/input"
 OUT_DIR = "/output"
 
 
 def setup(n):
-    """Per-size tables: peers, units (rows then columns), cell units."""
+    """Per-size tables: peers, units (rows then columns), unit bits.
+
+    unitbit[i] is a bitmask over the 2n units with the bits of cell
+    i's row and column set, so marking both units dirty after a
+    domain shrink is a single OR into an int mask.
+    """
     got = CACHE.get(n)
     if got is not None:
         return got
@@ -38,15 +48,17 @@ def setup(n):
                 [r * n + cc for cc in range(n) if cc != c]
                 + [rr * n + c for rr in range(n) if rr != r]
             ))
-    cell_units = [(i // n, n + i % n) for i in range(n * n)]
-    got = (peers, units, cell_units)
+    unitbit = tuple(
+        (1 << (i // n)) | (1 << (n + i % n)) for i in range(n * n)
+    )
+    got = (peers, units, unitbit)
     CACHE[n] = got
     return got
 
 
 def solve(n, givens, ineqs):
     """Return the solved domain list (one singleton mask per cell)."""
-    peers, units, cell_units = setup(n)
+    peers, units, unitbit = setup(n)
     full = (1 << n) - 1
     m = n * n
     gt = [[] for _ in range(m)]  # gt[a]: cells b with a < b
@@ -73,28 +85,25 @@ def solve(n, givens, ineqs):
             marked[b] = 1
             queue.append(b)
 
-    def propagate(dom, queue, dirty0):
+    # Hot tables bound as default arguments so the inner loops read
+    # them as fast locals instead of closure cells.
+    def propagate(dom, queue, dirtymask, peers=peers, gt=gt, lt=lt,
+                  units=units, unitbit=unitbit, full=full, m=m):
         """Shrink domains to a fixed point; False on contradiction.
 
         Only cells whose domain just shrank are queued.  A singleton
         removes its value from every row/column peer; an inequality
         a < b trims a below b's largest value and b above a's
-        smallest.  Rows/columns touched by a shrink are rescanned for
-        hidden singles (a value that fits in only one cell of the
-        unit) and for a value that fits nowhere.
+        smallest.  Rows/columns touched by a shrink (tracked as bits
+        in dirtymask, one bit per unit) are rescanned for hidden
+        singles (a value that fits in only one cell of the unit) and
+        for a value that fits nowhere.
         """
         inq = bytearray(m)
         for a in queue:
             inq[a] = 1
-        dirty = bytearray(len(units))
-        dstack = []
-        for u in dirty0:
-            if not dirty[u]:
-                dirty[u] = 1
-                dstack.append(u)
         qpop = queue.pop
         qapp = queue.append
-        dapp = dstack.append
         while True:
             while queue:
                 a = qpop()
@@ -112,13 +121,7 @@ def solve(n, givens, ineqs):
                             if not inq[p]:
                                 inq[p] = 1
                                 qapp(p)
-                            u1, u2 = cell_units[p]
-                            if not dirty[u1]:
-                                dirty[u1] = 1
-                                dapp(u1)
-                            if not dirty[u2]:
-                                dirty[u2] = 1
-                                dapp(u2)
+                            dirtymask |= unitbit[p]
                 ga = gt[a]
                 if ga:
                     # b > a >= min(a): keep only values above min(a)
@@ -133,13 +136,7 @@ def solve(n, givens, ineqs):
                             if not inq[b]:
                                 inq[b] = 1
                                 qapp(b)
-                            u1, u2 = cell_units[b]
-                            if not dirty[u1]:
-                                dirty[u1] = 1
-                                dapp(u1)
-                            if not dirty[u2]:
-                                dirty[u2] = 1
-                                dapp(u2)
+                            dirtymask |= unitbit[b]
                 la = lt[a]
                 if la:
                     # c < a <= max(a): keep only values below max(a)
@@ -154,21 +151,20 @@ def solve(n, givens, ineqs):
                             if not inq[c]:
                                 inq[c] = 1
                                 qapp(c)
-                            u1, u2 = cell_units[c]
-                            if not dirty[u1]:
-                                dirty[u1] = 1
-                                dapp(u1)
-                            if not dirty[u2]:
-                                dirty[u2] = 1
-                                dapp(u2)
-            if not dstack:
+                            dirtymask |= unitbit[c]
+            if not dirtymask:
                 return True
-            scan = dstack
-            dstack = []
-            dapp = dstack.append
-            for u in scan:
-                dirty[u] = 0
-                unit = units[u]
+            scan = dirtymask
+            dirtymask = 0
+            while scan:
+                lsb = scan & -scan
+                scan ^= lsb
+                # A unit dirtied before its turn in this pass is about
+                # to be scanned with fresh domains, so drop its bit;
+                # bits set during or after its scan stay for the
+                # next pass.
+                dirtymask &= ~lsb
+                unit = units[lsb.bit_length() - 1]
                 once = 0
                 twice = 0
                 assigned = 0
@@ -191,21 +187,16 @@ def solve(n, givens, ineqs):
                                 if not inq[i]:
                                     inq[i] = 1
                                     qapp(i)
-                                u1, u2 = cell_units[i]
-                                if not dirty[u1]:
-                                    dirty[u1] = 1
-                                    dapp(u1)
-                                if not dirty[u2]:
-                                    dirty[u2] = 1
-                                    dapp(u2)
+                                dirtymask |= unitbit[i]
                             break
                     else:
                         return False
-            if not queue and not dstack:
+            if not queue and not dirtymask:
                 return True
 
-    def search(dom, queue, dirty0):
-        if not propagate(dom, queue, dirty0):
+    def search(dom, queue, dirtymask, peers=peers, gt=gt, lt=lt,
+               unitbit=unitbit, deg=deg, POP=POP):
+        if not propagate(dom, queue, dirtymask):
             return None
         # Branch cell: fewest values left; ties by dynamic degree
         # (open peers, inequality neighbours counted double).
@@ -243,7 +234,7 @@ def solve(n, givens, ineqs):
             vals.append(bit)
         if len(lt[best]) > len(gt[best]):
             vals.reverse()
-        cu = cell_units[best]
+        cu = unitbit[best]
         for bit in vals:
             nd = dom[:]
             nd[best] = bit
@@ -252,7 +243,7 @@ def solve(n, givens, ineqs):
                 return got
         return None
 
-    return search(dom, queue, range(len(units)))
+    return search(dom, queue, (1 << len(units)) - 1)
 
 
 def run(data):
@@ -273,9 +264,8 @@ def run(data):
             ineqs.append((r1 * n + c1, r2 * n + c2))
         dom = solve(n, givens, ineqs)
         for r in range(n):
-            out.append(" ".join(
-                str(dom[r * n + c].bit_length()) for c in range(n)
-            ))
+            base = r * n
+            out.append(" ".join(map(STR.__getitem__, dom[base:base + n])))
     return "\n".join(out) + "\n"
 
 
